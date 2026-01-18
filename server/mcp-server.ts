@@ -170,11 +170,9 @@ function processRequest(request: McpRequest, clientProtocolVersion?: string): Mc
   try {
     switch (request.method) {
       case "initialize": {
-        // Get client's requested protocol version
         const params = request.params as { protocolVersion?: string } | undefined;
         const requestedVersion = params?.protocolVersion || clientProtocolVersion;
         
-        // Validate protocol version - must be supported
         if (requestedVersion && !SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion)) {
           throw new Error(`Unsupported protocol version: ${requestedVersion}. Supported: ${SUPPORTED_PROTOCOL_VERSIONS.join(", ")}`);
         }
@@ -232,6 +230,11 @@ function processRequest(request: McpRequest, clientProtocolVersion?: string): Mc
   return response;
 }
 
+// Send SSE message
+function sendSseMessage(res: Response, data: unknown): void {
+  res.write(`data: ${JSON.stringify(data)}\n\n`);
+}
+
 // Express handler for MCP endpoint
 export function handleMcpRequest(req: Request, res: Response): void {
   // Handle CORS for MCP clients
@@ -244,26 +247,32 @@ export function handleMcpRequest(req: Request, res: Response): void {
     return;
   }
 
-  // Get protocol version from header
   const protocolVersionHeader = req.headers["mcp-protocol-version"] as string | undefined;
+  const accept = req.headers.accept || "";
+  const wantsSSE = accept.includes("text/event-stream");
 
-  // Validate protocol version header if provided (before any processing)
+  // Validate protocol version header if provided
   if (protocolVersionHeader && !SUPPORTED_PROTOCOL_VERSIONS.includes(protocolVersionHeader)) {
     res.status(400).send(`Unsupported MCP-Protocol-Version: ${protocolVersionHeader}. Supported: ${SUPPORTED_PROTOCOL_VERSIONS.join(", ")}`);
     return;
   }
 
-  // Handle GET requests - MCP spec: SSE stream or 405
+  // Handle GET requests - SSE stream for server-to-client communication
   if (req.method === "GET") {
-    const accept = req.headers.accept || "";
-    
-    if (accept.includes("text/event-stream")) {
-      // SSE stream for server-to-client communication
+    if (wantsSSE) {
       res.setHeader("Content-Type", "text/event-stream");
       res.setHeader("Cache-Control", "no-cache");
       res.setHeader("Connection", "keep-alive");
+      res.flushHeaders();
       
-      // Keep connection alive with periodic comments
+      // Send server ready event
+      sendSseMessage(res, {
+        jsonrpc: "2.0",
+        method: "notifications/initialized",
+        params: { serverInfo }
+      });
+      
+      // Keep connection alive
       const keepAlive = setInterval(() => {
         res.write(`: keep-alive\n\n`);
       }, 30000);
@@ -275,7 +284,7 @@ export function handleMcpRequest(req: Request, res: Response): void {
       return;
     }
     
-    // Per MCP spec, GET without SSE accept header should return 405 (plain, no JSON-RPC)
+    // GET without SSE - return 405
     res.status(405).send("Method Not Allowed. Use POST for JSON-RPC or GET with Accept: text/event-stream for SSE.");
     return;
   }
@@ -295,7 +304,7 @@ export function handleMcpRequest(req: Request, res: Response): void {
       return;
     }
 
-    // Check if it's a notification (no id) - return 202 Accepted
+    // Notification (no id) - return 202 Accepted
     if (body.id === undefined) {
       processRequest(body, protocolVersionHeader);
       res.status(202).end();
@@ -304,11 +313,11 @@ export function handleMcpRequest(req: Request, res: Response): void {
 
     const response = processRequest(body, protocolVersionHeader);
     
-    // Check Accept header for streaming preference
-    const accept = req.headers.accept || "";
-    if (accept.includes("text/event-stream") && !accept.includes("application/json")) {
+    // Return SSE if client prefers it (even if application/json is also present)
+    if (wantsSSE) {
       res.setHeader("Content-Type", "text/event-stream");
-      res.write(`data: ${JSON.stringify(response)}\n\n`);
+      res.setHeader("Cache-Control", "no-cache");
+      sendSseMessage(res, response);
       res.end();
     } else {
       res.json(response);
@@ -316,6 +325,5 @@ export function handleMcpRequest(req: Request, res: Response): void {
     return;
   }
 
-  // All other methods - plain 405
   res.status(405).send("Method Not Allowed");
 }
