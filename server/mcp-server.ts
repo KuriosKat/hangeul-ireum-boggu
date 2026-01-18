@@ -1,5 +1,6 @@
 import type { Request, Response } from "express";
 import { restoreKoreanText, detectEncoding, getEncodingInfo } from "./korean-restorer";
+import { randomUUID } from "crypto";
 
 // MCP Protocol Types
 interface McpRequest {
@@ -88,6 +89,9 @@ const serverInfo = {
   version: "1.0.0",
   description: "깨진 한글 텍스트 복구 MCP 서버",
 };
+
+// Store active SSE connections
+const sseConnections = new Map<string, Response>();
 
 // Handle tool calls
 function handleToolCall(toolName: string, args: Record<string, unknown>): unknown {
@@ -230,14 +234,96 @@ function processRequest(request: McpRequest, clientProtocolVersion?: string): Mc
   return response;
 }
 
-// Send SSE message
-function sendSseMessage(res: Response, data: unknown): void {
+// Send SSE message to a specific connection
+function sendSseMessage(res: Response, event: string, data: unknown): void {
+  res.write(`event: ${event}\n`);
   res.write(`data: ${JSON.stringify(data)}\n\n`);
 }
 
-// Express handler for MCP endpoint
+// Handle SSE endpoint (GET /sse)
+export function handleSseEndpoint(req: Request, res: Response): void {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept");
+
+  if (req.method === "OPTIONS") {
+    res.status(200).end();
+    return;
+  }
+
+  // Set SSE headers
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  res.flushHeaders();
+
+  // Generate session ID
+  const sessionId = randomUUID();
+  sseConnections.set(sessionId, res);
+
+  // Send endpoint event with message URL
+  const messageEndpoint = `/messages?sessionId=${sessionId}`;
+  sendSseMessage(res, "endpoint", messageEndpoint);
+
+  // Keep-alive
+  const keepAlive = setInterval(() => {
+    res.write(`: keep-alive\n\n`);
+  }, 15000);
+
+  // Cleanup on close
+  req.on("close", () => {
+    clearInterval(keepAlive);
+    sseConnections.delete(sessionId);
+  });
+}
+
+// Handle messages endpoint (POST /messages)
+export function handleMessagesEndpoint(req: Request, res: Response): void {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept");
+
+  if (req.method === "OPTIONS") {
+    res.status(200).end();
+    return;
+  }
+
+  const sessionId = req.query.sessionId as string;
+  const sseConnection = sessionId ? sseConnections.get(sessionId) : null;
+
+  const body = req.body as McpRequest;
+
+  if (!body || !body.jsonrpc || body.jsonrpc !== "2.0") {
+    res.status(400).json({
+      jsonrpc: "2.0",
+      error: {
+        code: -32600,
+        message: "Invalid JSON-RPC request",
+      },
+    });
+    return;
+  }
+
+  // Notification (no id) - return 202 Accepted
+  if (body.id === undefined) {
+    processRequest(body);
+    res.status(202).end();
+    return;
+  }
+
+  const response = processRequest(body);
+
+  // If SSE connection exists, also send via SSE
+  if (sseConnection) {
+    sendSseMessage(sseConnection, "message", response);
+  }
+
+  res.json(response);
+}
+
+// Legacy MCP endpoint for backward compatibility
 export function handleMcpRequest(req: Request, res: Response): void {
-  // Handle CORS for MCP clients
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept, MCP-Protocol-Version");
@@ -247,45 +333,28 @@ export function handleMcpRequest(req: Request, res: Response): void {
     return;
   }
 
-  const protocolVersionHeader = req.headers["mcp-protocol-version"] as string | undefined;
   const accept = req.headers.accept || "";
   const wantsSSE = accept.includes("text/event-stream");
 
-  // Validate protocol version header if provided
-  if (protocolVersionHeader && !SUPPORTED_PROTOCOL_VERSIONS.includes(protocolVersionHeader)) {
-    res.status(400).send(`Unsupported MCP-Protocol-Version: ${protocolVersionHeader}. Supported: ${SUPPORTED_PROTOCOL_VERSIONS.join(", ")}`);
-    return;
-  }
-
-  // Handle GET requests - SSE stream for server-to-client communication
+  // Handle GET requests - redirect to /sse or provide info
   if (req.method === "GET") {
     if (wantsSSE) {
-      res.setHeader("Content-Type", "text/event-stream");
-      res.setHeader("Cache-Control", "no-cache");
-      res.setHeader("Connection", "keep-alive");
-      res.flushHeaders();
-      
-      // Send server ready event
-      sendSseMessage(res, {
-        jsonrpc: "2.0",
-        method: "notifications/initialized",
-        params: { serverInfo }
-      });
-      
-      // Keep connection alive
-      const keepAlive = setInterval(() => {
-        res.write(`: keep-alive\n\n`);
-      }, 30000);
-      
-      req.on("close", () => {
-        clearInterval(keepAlive);
-      });
-      
+      // Redirect to /sse endpoint
+      res.redirect(307, "/sse");
       return;
     }
     
-    // GET without SSE - return 405
-    res.status(405).send("Method Not Allowed. Use POST for JSON-RPC or GET with Accept: text/event-stream for SSE.");
+    // Return server info
+    res.json({
+      name: serverInfo.name,
+      version: serverInfo.version,
+      description: serverInfo.description,
+      endpoints: {
+        sse: "/sse",
+        messages: "/messages",
+      },
+      supportedProtocolVersions: SUPPORTED_PROTOCOL_VERSIONS,
+    });
     return;
   }
 
@@ -304,20 +373,18 @@ export function handleMcpRequest(req: Request, res: Response): void {
       return;
     }
 
-    // Notification (no id) - return 202 Accepted
     if (body.id === undefined) {
-      processRequest(body, protocolVersionHeader);
+      processRequest(body);
       res.status(202).end();
       return;
     }
 
-    const response = processRequest(body, protocolVersionHeader);
+    const response = processRequest(body);
     
-    // Return SSE if client prefers it (even if application/json is also present)
     if (wantsSSE) {
       res.setHeader("Content-Type", "text/event-stream");
       res.setHeader("Cache-Control", "no-cache");
-      sendSseMessage(res, response);
+      res.write(`data: ${JSON.stringify(response)}\n\n`);
       res.end();
     } else {
       res.json(response);
