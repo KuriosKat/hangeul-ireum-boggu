@@ -97,16 +97,12 @@ function handleToolCall(toolName: string, args: Record<string, unknown>): unknow
         throw new Error("text 파라미터가 필요합니다");
       }
       const result = restoreKoreanText(text);
+      const confidencePercent = Math.round(result.confidence * 100);
       return {
         content: [
           {
             type: "text",
-            text: JSON.stringify({
-              original: result.original,
-              restored: result.restored,
-              encoding: result.encoding,
-              confidence: Math.round(result.confidence * 100) + "%",
-            }, null, 2),
+            text: `깨진 텍스트: ${result.original}\n복구된 텍스트: ${result.restored}\n신뢰도: ${confidencePercent}%\n인코딩: ${result.encoding}`,
           },
         ],
       };
@@ -117,14 +113,12 @@ function handleToolCall(toolName: string, args: Record<string, unknown>): unknow
         throw new Error("text 파라미터가 필요합니다");
       }
       const result = detectEncoding(text);
+      const confidencePercent = Math.round(result.confidence * 100);
       return {
         content: [
           {
             type: "text",
-            text: JSON.stringify({
-              encoding: result.encoding,
-              confidence: Math.round(result.confidence * 100) + "%",
-            }, null, 2),
+            text: `입력 텍스트: ${text}\n감지된 인코딩: ${result.encoding}\n신뢰도: ${confidencePercent}%`,
           },
         ],
       };
