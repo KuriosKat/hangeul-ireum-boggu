@@ -1,6 +1,5 @@
 import type { Request, Response } from "express";
 import { restoreKoreanText, detectEncoding, getEncodingInfo } from "./korean-restorer";
-import { randomUUID } from "crypto";
 
 // MCP Protocol Types
 interface McpRequest {
@@ -34,8 +33,8 @@ interface McpTool {
   };
 }
 
-// Supported protocol versions
-const SUPPORTED_PROTOCOL_VERSIONS = ["2024-11-05", "2025-03-26"];
+// Protocol version (2025-03-26 for Streamable HTTP)
+const PROTOCOL_VERSION = "2025-03-26";
 
 // Define available tools
 const tools: McpTool[] = [
@@ -87,11 +86,7 @@ const tools: McpTool[] = [
 const serverInfo = {
   name: "korean-text-restorer",
   version: "1.0.0",
-  description: "깨진 한글 텍스트 복구 MCP 서버",
 };
-
-// Store active SSE connections
-const sseConnections = new Map<string, Response>();
 
 // Handle tool calls
 function handleToolCall(toolName: string, args: Record<string, unknown>): unknown {
@@ -164,8 +159,8 @@ function handleToolCall(toolName: string, args: Record<string, unknown>): unknow
   }
 }
 
-// Process MCP request
-function processRequest(request: McpRequest, clientProtocolVersion?: string): McpResponse {
+// Process a single MCP request
+function processRequest(request: McpRequest): McpResponse {
   const response: McpResponse = {
     jsonrpc: "2.0",
     id: request.id,
@@ -174,15 +169,8 @@ function processRequest(request: McpRequest, clientProtocolVersion?: string): Mc
   try {
     switch (request.method) {
       case "initialize": {
-        const params = request.params as { protocolVersion?: string } | undefined;
-        const requestedVersion = params?.protocolVersion || clientProtocolVersion;
-        
-        if (requestedVersion && !SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion)) {
-          throw new Error(`Unsupported protocol version: ${requestedVersion}. Supported: ${SUPPORTED_PROTOCOL_VERSIONS.join(", ")}`);
-        }
-        
         response.result = {
-          protocolVersion: requestedVersion || SUPPORTED_PROTOCOL_VERSIONS[0],
+          protocolVersion: PROTOCOL_VERSION,
           capabilities: {
             tools: {},
           },
@@ -191,6 +179,7 @@ function processRequest(request: McpRequest, clientProtocolVersion?: string): Mc
         break;
       }
 
+      case "notifications/initialized":
       case "initialized":
         response.result = {};
         break;
@@ -234,135 +223,67 @@ function processRequest(request: McpRequest, clientProtocolVersion?: string): Mc
   return response;
 }
 
-// Send SSE message to a specific connection
-function sendSseMessage(res: Response, event: string, data: unknown): void {
-  res.write(`event: ${event}\n`);
-  res.write(`data: ${JSON.stringify(data)}\n\n`);
-}
 
-// Handle SSE endpoint (GET /sse)
-export function handleSseEndpoint(req: Request, res: Response): void {
+// Streamable HTTP MCP endpoint handler
+export function handleMcpEndpoint(req: Request, res: Response): void {
+  // CORS headers
   res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept");
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept, Mcp-Session-Id, Last-Event-ID");
+  res.setHeader("Access-Control-Expose-Headers", "Mcp-Session-Id");
 
+  // Handle OPTIONS (preflight)
   if (req.method === "OPTIONS") {
     res.status(200).end();
     return;
   }
 
-  // Set SSE headers
-  res.setHeader("Content-Type", "text/event-stream");
-  res.setHeader("Cache-Control", "no-cache");
-  res.setHeader("Connection", "keep-alive");
-  res.setHeader("X-Accel-Buffering", "no");
-  res.flushHeaders();
-
-  // Generate session ID
-  const sessionId = randomUUID();
-  sseConnections.set(sessionId, res);
-
-  // Send endpoint event with message URL
-  const messageEndpoint = `/messages?sessionId=${sessionId}`;
-  sendSseMessage(res, "endpoint", messageEndpoint);
-
-  // Keep-alive
-  const keepAlive = setInterval(() => {
-    res.write(`: keep-alive\n\n`);
-  }, 15000);
-
-  // Cleanup on close
-  req.on("close", () => {
-    clearInterval(keepAlive);
-    sseConnections.delete(sessionId);
-  });
-}
-
-// Handle messages endpoint (POST /messages)
-export function handleMessagesEndpoint(req: Request, res: Response): void {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept");
-
-  if (req.method === "OPTIONS") {
+  // Handle DELETE (session termination - we're stateless so just accept)
+  if (req.method === "DELETE") {
     res.status(200).end();
     return;
   }
 
-  const sessionId = req.query.sessionId as string;
-  const sseConnection = sessionId ? sseConnections.get(sessionId) : null;
-
-  const body = req.body as McpRequest;
-
-  if (!body || !body.jsonrpc || body.jsonrpc !== "2.0") {
-    res.status(400).json({
-      jsonrpc: "2.0",
-      error: {
-        code: -32600,
-        message: "Invalid JSON-RPC request",
-      },
-    });
-    return;
-  }
-
-  // Notification (no id) - return 202 Accepted
-  if (body.id === undefined) {
-    processRequest(body);
-    res.status(202).end();
-    return;
-  }
-
-  const response = processRequest(body);
-
-  // If SSE connection exists, also send via SSE
-  if (sseConnection) {
-    sendSseMessage(sseConnection, "message", response);
-  }
-
-  res.json(response);
-}
-
-// Legacy MCP endpoint for backward compatibility
-export function handleMcpRequest(req: Request, res: Response): void {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept, MCP-Protocol-Version");
-
-  if (req.method === "OPTIONS") {
-    res.status(200).end();
-    return;
-  }
-
-  const accept = req.headers.accept || "";
-  const wantsSSE = accept.includes("text/event-stream");
-
-  // Handle GET requests - redirect to /sse or provide info
+  // Handle GET (SSE stream for server-to-client messages)
   if (req.method === "GET") {
-    if (wantsSSE) {
-      // Redirect to /sse endpoint
-      res.redirect(307, "/sse");
+    const accept = req.headers.accept || "";
+    
+    if (!accept.includes("text/event-stream")) {
+      res.status(405).json({
+        jsonrpc: "2.0",
+        error: {
+          code: -32600,
+          message: "GET requires Accept: text/event-stream header",
+        },
+      });
       return;
     }
-    
-    // Return server info
-    res.json({
-      name: serverInfo.name,
-      version: serverInfo.version,
-      description: serverInfo.description,
-      endpoints: {
-        sse: "/sse",
-        messages: "/messages",
-      },
-      supportedProtocolVersions: SUPPORTED_PROTOCOL_VERSIONS,
+
+    // Set SSE headers
+    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Cache-Control", "no-cache");
+    res.setHeader("Connection", "keep-alive");
+    res.flushHeaders();
+
+    // Keep connection alive with periodic pings
+    const keepAlive = setInterval(() => {
+      res.write(": ping\n\n");
+    }, 15000);
+
+    req.on("close", () => {
+      clearInterval(keepAlive);
     });
+
     return;
   }
 
-  // Handle POST requests (JSON-RPC)
+  // Handle POST (JSON-RPC messages)
   if (req.method === "POST") {
-    const body = req.body as McpRequest;
-    
-    if (!body || !body.jsonrpc || body.jsonrpc !== "2.0") {
+    const accept = req.headers.accept || "";
+    const body = req.body;
+
+    // Validate JSON-RPC format
+    if (!body || (typeof body === "object" && !body.jsonrpc)) {
       res.status(400).json({
         jsonrpc: "2.0",
         error: {
@@ -373,24 +294,57 @@ export function handleMcpRequest(req: Request, res: Response): void {
       return;
     }
 
-    if (body.id === undefined) {
-      processRequest(body);
+    // Handle batch requests
+    const requests: McpRequest[] = Array.isArray(body) ? body : [body];
+
+    // Check if all are notifications/responses (no id requiring response)
+    const allNotificationsOrResponses = requests.every(
+      r => r.id === undefined || (r as any).result !== undefined || (r as any).error !== undefined
+    );
+
+    if (allNotificationsOrResponses) {
+      // Process notifications but return 202 Accepted
+      requests.forEach(r => {
+        if (r.method) processRequest(r);
+      });
       res.status(202).end();
       return;
     }
 
-    const response = processRequest(body);
-    
+    // Process requests and collect responses
+    const responses = requests
+      .filter(r => r.id !== undefined && r.method)
+      .map(r => processRequest(r));
+
+    // Return response(s)
+    const wantsSSE = accept.includes("text/event-stream");
+
     if (wantsSSE) {
+      // Return as SSE stream
       res.setHeader("Content-Type", "text/event-stream");
       res.setHeader("Cache-Control", "no-cache");
-      res.write(`data: ${JSON.stringify(response)}\n\n`);
+      
+      const result = responses.length === 1 ? responses[0] : responses;
+      res.write(`data: ${JSON.stringify(result)}\n\n`);
       res.end();
     } else {
-      res.json(response);
+      // Return as JSON
+      res.setHeader("Content-Type", "application/json");
+      if (responses.length === 1) {
+        res.json(responses[0]);
+      } else {
+        res.json(responses);
+      }
     }
     return;
   }
 
-  res.status(405).send("Method Not Allowed");
+  // Method not allowed
+  res.status(405).json({
+    jsonrpc: "2.0",
+    error: {
+      code: -32600,
+      message: "Method not allowed",
+    },
+  });
 }

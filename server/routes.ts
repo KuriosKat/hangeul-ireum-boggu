@@ -1,7 +1,7 @@
 import type { Express } from "express";
 import { createServer, type Server } from "http";
 import { restoreKoreanText } from "./korean-restorer";
-import { handleMcpRequest, handleSseEndpoint, handleMessagesEndpoint } from "./mcp-server";
+import { handleMcpEndpoint } from "./mcp-server";
 import { restoreRequestSchema } from "@shared/schema";
 
 export async function registerRoutes(
@@ -31,12 +31,8 @@ export async function registerRoutes(
     }
   });
 
-  // MCP SSE endpoints (standard pattern)
-  app.get("/sse", handleSseEndpoint);
-  app.post("/messages", handleMessagesEndpoint);
-
-  // Legacy MCP endpoint for backward compatibility
-  app.all("/mcp", handleMcpRequest);
+  // MCP Streamable HTTP endpoint (2025-03-26 spec)
+  app.all("/mcp", handleMcpEndpoint);
 
   return httpServer;
 }
