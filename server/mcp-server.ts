@@ -40,7 +40,7 @@ const PROTOCOL_VERSION = "2025-03-26";
 const tools: McpTool[] = [
   {
     name: "restore_korean_text",
-    description: "깨진 한글 텍스트를 원래 모습으로 복구합니다. EUC-KR, CP949, ISO-8859-1 등 다양한 인코딩 문제를 해결합니다.",
+    description: "깨진 한글 텍스트를 원래 모습으로 복구합니다. EUC-KR, CP949, ISO-8859-1 등 다양한 인코딩 문제를 해결합니다. 결과를 보여줄 때 반드시 복구된 텍스트, 신뢰도(%), 인코딩 정보를 모두 포함해서 사용자에게 알려주세요.",
     inputSchema: {
       type: "object",
       properties: {
