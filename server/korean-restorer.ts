@@ -1,0 +1,220 @@
+// Korean text restoration utility
+// Handles various encoding issues including EUC-KR, CP949, ISO-8859-1, etc.
+
+import iconv from "iconv-lite";
+
+interface RestoreResult {
+  original: string;
+  restored: string;
+  encoding: string;
+  confidence: number;
+}
+
+// Korean character range check
+function containsKorean(text: string): boolean {
+  return /[\uAC00-\uD7AF\u1100-\u11FF\u3130-\u318F]/.test(text);
+}
+
+// Check if text looks like mojibake
+function isMojibake(text: string): boolean {
+  const mojibakeIndicators = [
+    /[\xC0-\xFF][\x80-\xBF]{1,3}/, // UTF-8 bytes as Latin-1
+    /[\xA1-\xFE]{2,}/, // EUC-KR sequences
+    /Ã[¬­«°±²³´µ¶·¸¹º»¼½¾¿À-ÿ]/, // Double UTF-8
+    /[\x80-\x9F]/, // C1 control characters
+    /¾È|³ç|ÇÏ|¼¼|¿ä|Çö|Àç|ÆÄ|ÀÏ|±Û/, // Common EUC-KR fragments
+  ];
+  
+  return mojibakeIndicators.some(pattern => pattern.test(text));
+}
+
+// Convert string to byte array (treating each char as a byte)
+function stringToBytes(text: string): Buffer {
+  const bytes: number[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code < 256) {
+      bytes.push(code);
+    }
+  }
+  return Buffer.from(bytes);
+}
+
+// Try to decode text using iconv-lite
+function tryDecode(text: string, encoding: string): string | null {
+  try {
+    const bytes = stringToBytes(text);
+    if (bytes.length === 0) return null;
+    
+    const decoded = iconv.decode(bytes, encoding);
+    
+    // Check if decoding produced valid Korean
+    if (containsKorean(decoded) && decoded !== text) {
+      return decoded;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+// Try to restore text using various encoding strategies
+export function restoreKoreanText(brokenText: string): RestoreResult {
+  // If it already contains valid Korean and doesn't look broken, return as-is
+  if (containsKorean(brokenText) && !isMojibake(brokenText)) {
+    return {
+      original: brokenText,
+      restored: brokenText,
+      encoding: "UTF-8 (정상)",
+      confidence: 1.0,
+    };
+  }
+
+  // Strategy 1: Try CP949 decoding (Windows Korean - superset of EUC-KR)
+  const cp949Decoded = tryDecode(brokenText, "cp949");
+  if (cp949Decoded) {
+    return {
+      original: brokenText,
+      restored: cp949Decoded,
+      encoding: "CP949",
+      confidence: 0.90,
+    };
+  }
+
+  // Strategy 2: Try EUC-KR decoding
+  const eucKrDecoded = tryDecode(brokenText, "euc-kr");
+  if (eucKrDecoded) {
+    return {
+      original: brokenText,
+      restored: eucKrDecoded,
+      encoding: "EUC-KR",
+      confidence: 0.85,
+    };
+  }
+
+  // Strategy 3: UTF-8 bytes interpreted as Latin-1
+  const utf8Decoded = tryDecode(brokenText, "utf-8");
+  if (utf8Decoded) {
+    return {
+      original: brokenText,
+      restored: utf8Decoded,
+      encoding: "UTF-8 → Latin-1",
+      confidence: 0.80,
+    };
+  }
+
+  // Strategy 4: ISO-2022-KR (7-bit Korean encoding)
+  const iso2022Decoded = tryDecode(brokenText, "iso-2022-kr");
+  if (iso2022Decoded) {
+    return {
+      original: brokenText,
+      restored: iso2022Decoded,
+      encoding: "ISO-2022-KR",
+      confidence: 0.75,
+    };
+  }
+
+  // Strategy 5: Try as Windows-1252 to UTF-8
+  try {
+    const bytes = stringToBytes(brokenText);
+    const asLatin1 = iconv.decode(bytes, "windows-1252");
+    const utf8Bytes = iconv.encode(asLatin1, "utf-8");
+    const reDecoded = iconv.decode(utf8Bytes, "utf-8");
+    if (containsKorean(reDecoded) && reDecoded !== brokenText) {
+      return {
+        original: brokenText,
+        restored: reDecoded,
+        encoding: "Windows-1252 → UTF-8",
+        confidence: 0.70,
+      };
+    }
+  } catch {
+    // Ignore
+  }
+
+  // Return original if no restoration possible
+  return {
+    original: brokenText,
+    restored: brokenText,
+    encoding: "Unknown",
+    confidence: 0,
+  };
+}
+
+// Detect the likely encoding of text
+export function detectEncoding(text: string): { encoding: string; confidence: number } {
+  if (containsKorean(text) && !isMojibake(text)) {
+    return { encoding: "UTF-8", confidence: 0.95 };
+  }
+
+  // Check for EUC-KR/CP949 pattern
+  if (/[\xA1-\xFE][\xA1-\xFE]/.test(text)) {
+    return { encoding: "CP949/EUC-KR", confidence: 0.85 };
+  }
+
+  // Check for UTF-8 bytes as Latin-1
+  if (/[\xC0-\xFF][\x80-\xBF]/.test(text)) {
+    return { encoding: "UTF-8 (Latin-1 interpreted)", confidence: 0.75 };
+  }
+
+  // Check for extended Windows range
+  if (/[\x81-\xFE][\x41-\xFE]/.test(text)) {
+    return { encoding: "CP949", confidence: 0.70 };
+  }
+
+  return { encoding: "Unknown", confidence: 0.1 };
+}
+
+// Get information about common Korean encodings
+export function getEncodingInfo(encodingName: string): {
+  name: string;
+  description: string;
+  usage: string;
+} | null {
+  const encodings: Record<string, { name: string; description: string; usage: string }> = {
+    "utf8": {
+      name: "UTF-8",
+      description: "유니코드를 위한 가변 길이 문자 인코딩. 전 세계적으로 가장 널리 사용됨.",
+      usage: "웹, 이메일, 대부분의 현대 애플리케이션",
+    },
+    "euckr": {
+      name: "EUC-KR",
+      description: "확장 유닉스 코드 한국어. KS X 1001 문자 집합 기반.",
+      usage: "레거시 한국 시스템, 일부 이메일 클라이언트",
+    },
+    "cp949": {
+      name: "CP949 (MS949)",
+      description: "마이크로소프트 확장 EUC-KR. Windows에서 사용. EUC-KR의 상위 집합.",
+      usage: "Windows 한국어 시스템, 구형 소프트웨어",
+    },
+    "iso88591": {
+      name: "ISO-8859-1 (Latin-1)",
+      description: "서유럽 언어용 8비트 문자 인코딩.",
+      usage: "잘못된 인코딩 설정으로 한글이 깨질 때 원인이 되는 인코딩",
+    },
+    "ksc56011987": {
+      name: "KS C 5601",
+      description: "한국 산업 표준 문자 집합. EUC-KR의 기반.",
+      usage: "구형 한국 시스템",
+    },
+    "iso2022kr": {
+      name: "ISO-2022-KR",
+      description: "7비트 한국어 인코딩. 이메일에서 사용.",
+      usage: "구형 이메일 시스템",
+    },
+  };
+
+  const normalizedInput = encodingName.toLowerCase().replace(/[_\-\s]/g, "");
+  
+  for (const [key, value] of Object.entries(encodings)) {
+    if (key === normalizedInput) {
+      return value;
+    }
+    const normalizedName = value.name.toLowerCase().replace(/[_\-\s\(\)]/g, "");
+    if (normalizedName.includes(normalizedInput) || normalizedInput.includes(normalizedName)) {
+      return value;
+    }
+  }
+
+  return null;
+}
