@@ -62,9 +62,9 @@ export default function Home() {
   };
 
   const exampleTexts = [
-    { broken: "è°î∏Ç", description: "EUC-KR → UTF-8" },
     { broken: "¾È³çÇÏ¼¼¿ä", description: "CP949 깨짐" },
     { broken: "ÇÑ±Û Å×½ºÆ®", description: "인코딩 오류" },
+    { broken: "°¨»çÇÕ´Ï´Ù", description: "EUC-KR 깨짐" },
   ];
 
   return (

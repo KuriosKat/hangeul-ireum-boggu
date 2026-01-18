@@ -26,12 +26,18 @@ Preferred communication style: Simple, everyday language.
 
 ### Core Features
 1. **Text Restoration API** (`POST /api/restore`): Accepts corrupted Korean text and returns restored text with encoding detection and confidence score
-2. **MCP Server** (`/mcp`): Implements Model Context Protocol (2024-11-05 spec) for AI tool integration with PlayMCP/KakaoMCP compatibility
+2. **MCP Server** (`/mcp`): Implements Model Context Protocol (2025-03-26 Streamable HTTP) for AI tool integration with PlayMCP/KakaoMCP compatibility
 
 ### MCP Tools (3 tools)
 1. `restore_korean_text` - Restores broken Korean text to original
 2. `detect_encoding` - Detects the encoding of garbled text
 3. `get_encoding_info` - Returns information about specific encodings (UTF-8, EUC-KR, CP949, etc.)
+
+### MCP Protocol
+- **Version**: 2025-03-26 (Streamable HTTP)
+- **Endpoint**: `/mcp` (single endpoint supporting GET, POST, DELETE)
+- **Transport**: Streamable HTTP (stateless, no session required)
+- **Response Formats**: JSON or SSE (based on Accept header)
 
 ### Project Structure
 ```

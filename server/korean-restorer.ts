@@ -23,32 +23,74 @@ function isMojibake(text: string): boolean {
     /Ã[¬­«°±²³´µ¶·¸¹º»¼½¾¿À-ÿ]/, // Double UTF-8
     /[\x80-\x9F]/, // C1 control characters
     /¾È|³ç|ÇÏ|¼¼|¿ä|Çö|Àç|ÆÄ|ÀÏ|±Û/, // Common EUC-KR fragments
+    /è|ë|ì|í|î|ï|ð|ñ|ò|ó|ô|õ|ö/, // Latin-1 characters commonly seen in mojibake
   ];
   
   return mojibakeIndicators.some(pattern => pattern.test(text));
 }
 
-// Convert string to byte array (treating each char as a byte)
+// Convert string to byte array (treating each char as a byte, handling > 255)
 function stringToBytes(text: string): Buffer {
   const bytes: number[] = [];
   for (let i = 0; i < text.length; i++) {
     const code = text.charCodeAt(i);
     if (code < 256) {
       bytes.push(code);
+    } else {
+      // For characters > 255, try to get UTF-8 bytes
+      const char = text[i];
+      const utf8Bytes = Buffer.from(char, 'utf-8');
+      // Skip multi-byte chars for byte-by-byte processing
     }
   }
   return Buffer.from(bytes);
 }
 
+// Try to extract raw bytes by interpreting as Latin-1
+function extractBytesAsLatin1(text: string): Buffer | null {
+  try {
+    // Filter to only single-byte chars
+    const bytes: number[] = [];
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      if (code < 256) {
+        bytes.push(code);
+      }
+    }
+    if (bytes.length === 0) return null;
+    return Buffer.from(bytes);
+  } catch {
+    return null;
+  }
+}
+
 // Try to decode text using iconv-lite
 function tryDecode(text: string, encoding: string): string | null {
   try {
-    const bytes = stringToBytes(text);
-    if (bytes.length === 0) return null;
+    const bytes = extractBytesAsLatin1(text);
+    if (!bytes || bytes.length === 0) return null;
     
     const decoded = iconv.decode(bytes, encoding);
     
     // Check if decoding produced valid Korean
+    if (containsKorean(decoded) && decoded !== text) {
+      return decoded;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+// Try double-encoding fix: UTF-8 → Latin-1 → UTF-8
+function tryDoubleUtf8Fix(text: string): string | null {
+  try {
+    // The text was UTF-8 bytes interpreted as Latin-1/Windows-1252
+    // We need to convert back to bytes, then decode as UTF-8
+    const bytes = extractBytesAsLatin1(text);
+    if (!bytes || bytes.length < 2) return null;
+    
+    const decoded = bytes.toString('utf-8');
     if (containsKorean(decoded) && decoded !== text) {
       return decoded;
     }
@@ -67,6 +109,17 @@ export function restoreKoreanText(brokenText: string): RestoreResult {
       restored: brokenText,
       encoding: "UTF-8 (정상)",
       confidence: 1.0,
+    };
+  }
+
+  // Strategy 0: Double UTF-8 encoding fix (UTF-8 bytes read as Latin-1)
+  const doubleUtf8Fixed = tryDoubleUtf8Fix(brokenText);
+  if (doubleUtf8Fixed) {
+    return {
+      original: brokenText,
+      restored: doubleUtf8Fixed,
+      encoding: "UTF-8 (이중 인코딩)",
+      confidence: 0.92,
     };
   }
 
@@ -114,19 +167,46 @@ export function restoreKoreanText(brokenText: string): RestoreResult {
     };
   }
 
-  // Strategy 5: Try as Windows-1252 to UTF-8
+  // Strategy 5: Try as Windows-1252 bytes to UTF-8
   try {
-    const bytes = stringToBytes(brokenText);
-    const asLatin1 = iconv.decode(bytes, "windows-1252");
-    const utf8Bytes = iconv.encode(asLatin1, "utf-8");
-    const reDecoded = iconv.decode(utf8Bytes, "utf-8");
-    if (containsKorean(reDecoded) && reDecoded !== brokenText) {
-      return {
-        original: brokenText,
-        restored: reDecoded,
-        encoding: "Windows-1252 → UTF-8",
-        confidence: 0.70,
-      };
+    const bytes = extractBytesAsLatin1(brokenText);
+    if (bytes && bytes.length > 0) {
+      const asLatin1 = iconv.decode(bytes, "windows-1252");
+      const utf8Bytes = iconv.encode(asLatin1, "utf-8");
+      const reDecoded = iconv.decode(utf8Bytes, "utf-8");
+      if (containsKorean(reDecoded) && reDecoded !== brokenText) {
+        return {
+          original: brokenText,
+          restored: reDecoded,
+          encoding: "Windows-1252 → UTF-8",
+          confidence: 0.70,
+        };
+      }
+    }
+  } catch {
+    // Ignore
+  }
+
+  // Strategy 6: Try interpreting as raw bytes for Korean
+  try {
+    const bytes = extractBytesAsLatin1(brokenText);
+    if (bytes && bytes.length >= 2) {
+      // Try multiple encodings
+      for (const enc of ['gbk', 'gb2312', 'big5', 'shift_jis']) {
+        try {
+          const decoded = iconv.decode(bytes, enc);
+          if (containsKorean(decoded)) {
+            return {
+              original: brokenText,
+              restored: decoded,
+              encoding: enc.toUpperCase(),
+              confidence: 0.60,
+            };
+          }
+        } catch {
+          // Continue
+        }
+      }
     }
   } catch {
     // Ignore
@@ -145,6 +225,12 @@ export function restoreKoreanText(brokenText: string): RestoreResult {
 export function detectEncoding(text: string): { encoding: string; confidence: number } {
   if (containsKorean(text) && !isMojibake(text)) {
     return { encoding: "UTF-8", confidence: 0.95 };
+  }
+
+  // Check for double UTF-8 encoding
+  const doubleUtf8Fixed = tryDoubleUtf8Fix(text);
+  if (doubleUtf8Fixed) {
+    return { encoding: "UTF-8 (이중 인코딩)", confidence: 0.90 };
   }
 
   // Check for EUC-KR/CP949 pattern
